@@ -1,7 +1,7 @@
 [project]
 name = "agent-sidecar"
 version = "0.1.0"
-description = "Add your description here"
+description = "Claude-driven decision sidecar for the DST AI companion mod"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=0.40",
