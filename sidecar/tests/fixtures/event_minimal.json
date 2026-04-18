@@ -1,0 +1,10 @@
+{
+  "agent_id": "c1_guid_1",
+  "trigger": "watchdog",
+  "timestamp_ingame": 100,
+  "world": {"day": 1, "time_of_day": "day", "season": "autumn", "minutes_to_next_phase": 5.0, "temperature": 20},
+  "self": {"pos": {"x": 0, "z": 0}, "hp": {"cur": 200, "max": 200}, "hunger": {"cur": 150, "max": 150}, "sanity": {"cur": 200, "max": 200}, "moisture": 0, "inventory": [], "current_action": null, "fallback_mode": false},
+  "player": {"id": 1, "name": "Wilson", "pos": {"x": 0, "z": 0}, "hp_pct": 1.0, "current_action": null},
+  "nearby_entities": [],
+  "trigger_payload": {"idle_seconds": 15}
+}
