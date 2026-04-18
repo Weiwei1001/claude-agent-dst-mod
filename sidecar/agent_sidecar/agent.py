@@ -1,5 +1,6 @@
 """agent — core Claude decision loop (Agent-SDK-style) over Anthropic SDK."""
 from __future__ import annotations
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -32,85 +33,97 @@ class ClaudeAgent:
     def __init__(self, deps: AgentDependencies, state: AgentState):
         self.deps = deps
         self.state = state
+        self._lock = asyncio.Lock()
 
     async def decide(self, event: Event) -> Response:
-        # Log the incoming event
-        self.deps.memory.append_event(_event_digest(event))
+        async with self._lock:
+            # Log the incoming event
+            self.deps.memory.append_event(_event_digest(event))
 
-        # Assemble conversation
-        memory_index = self.deps.memory.read("MEMORY.md")
-        user_msg = build_user_message(event, self.state, memory_index)
-        messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]
+            # Assemble conversation
+            memory_index = self.deps.memory.read("MEMORY.md")
+            user_msg = build_user_message(event, self.state, memory_index)
+            messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]
 
-        action: Action | None = None
-        thought: str = ""
-        chat: str | None = None
+            action: Action | None = None
+            thought: str = ""
+            chat: str | None = None
 
-        for _round in range(self.deps.max_tool_rounds):
-            resp: Message = await self.deps.anthropic_client.messages.create(
-                model=self.deps.model,
-                max_tokens=1024,
-                system=[
-                    {"type": "text", "text": SYSTEM_PROMPT,
-                     "cache_control": {"type": "ephemeral"}},
-                ],
-                tools=ALL_TOOLS,
-                messages=messages,
-            )
+            for _round in range(self.deps.max_tool_rounds):
+                resp: Message = await self.deps.anthropic_client.messages.create(
+                    model=self.deps.model,
+                    max_tokens=1024,
+                    system=[
+                        {"type": "text", "text": SYSTEM_PROMPT,
+                         "cache_control": {"type": "ephemeral"}},
+                    ],
+                    tools=ALL_TOOLS,
+                    messages=messages,
+                )
 
-            tool_results: list[dict[str, Any]] = []
-            assistant_blocks: list[dict[str, Any]] = []
-            for block in resp.content:
-                btype = getattr(block, "type", None)
-                if btype == "tool_use":
-                    assistant_blocks.append({
-                        "type": "tool_use",
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
-                    if block.name == "do_action":
-                        action, thought, chat = _parse_action_block(block.input)
-                    elif block.name == "read_memory":
-                        content = self._handle_read(block.input)
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": content,
+                tool_results: list[dict[str, Any]] = []
+                assistant_blocks: list[dict[str, Any]] = []
+                for block in resp.content:
+                    btype = getattr(block, "type", None)
+                    if btype == "tool_use":
+                        assistant_blocks.append({
+                            "type": "tool_use",
+                            "id": block.id,
+                            "name": block.name,
+                            "input": block.input,
                         })
-                    elif block.name == "update_memory":
-                        ok = self._handle_write(block.input)
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": "ok" if ok else "error",
-                            "is_error": not ok,
-                        })
-                elif btype == "text":
-                    assistant_blocks.append({"type": "text", "text": block.text})
+                        if block.name == "do_action":
+                            action, thought, chat = _parse_action_block(block.input)
+                            if action is None:
+                                # Acknowledge the invalid tool call so the messages
+                                # buffer stays protocol-consistent if we continue
+                                # looping.
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": f"error: {thought}",
+                                    "is_error": True,
+                                })
+                        elif block.name == "read_memory":
+                            content = self._handle_read(block.input)
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": content,
+                            })
+                        elif block.name == "update_memory":
+                            ok = self._handle_write(block.input)
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": "ok" if ok else "error",
+                                "is_error": not ok,
+                            })
+                    elif btype == "text":
+                        assistant_blocks.append({"type": "text", "text": block.text})
 
-            # End condition: action was emitted
-            if action is not None:
-                break
+                # End condition: action was emitted
+                if action is not None:
+                    break
 
-            # Otherwise feed tool results back
-            if not tool_results:
-                # model didn't use any tool and didn't pick an action; break to fallback
-                break
+                # Otherwise feed tool results back
+                if not tool_results:
+                    # model didn't use any tool and didn't pick an action; break to fallback
+                    break
 
-            messages.append({"role": "assistant", "content": assistant_blocks})
-            messages.append({"role": "user", "content": tool_results})
+                messages.append({"role": "assistant", "content": assistant_blocks})
+                messages.append({"role": "user", "content": tool_results})
 
-        if action is None:
-            log.warning("agent %s: no valid action after %d rounds, defaulting to idle",
-                        self.state.agent_id, self.deps.max_tool_rounds)
-            action = Action(type=ActionType.IDLE)
-            thought = "invalid response, idling"
+            if action is None:
+                log.warning("agent %s: no valid action after %d rounds, defaulting to idle",
+                            self.state.agent_id, self.deps.max_tool_rounds)
+                action = Action(type=ActionType.IDLE)
+                thought = "invalid response, idling"
 
-        outcome = None  # filled in by next event's action_complete trigger
-        self.state.record(event, action, outcome=outcome)
-        return Response(action=action, thought_bubble=thought or None,
-                        chat_say=chat, next_check_in=15)
+            outcome = None  # filled in by next event's action_complete trigger
+            self.state.record(event, action, outcome=outcome)
+            return Response(action=action, thought_bubble=thought or None,
+                            chat_say=chat, next_check_in=15)
 
     def _handle_read(self, inp: dict[str, Any]) -> str:
         path = inp.get("path", "")
@@ -125,7 +138,7 @@ class ClaudeAgent:
         try:
             self.deps.memory.write(path, content)
             return True
-        except ValueError:
+        except (ValueError, OSError):
             return False
 
 
