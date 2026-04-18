@@ -1,0 +1,10 @@
+# Copy to config.toml and edit. Or set ANTHROPIC_API_KEY env var instead.
+anthropic_api_key = "sk-ant-..."
+model = "claude-sonnet-4-6"
+host = "127.0.0.1"
+port = 8765
+memory_root = "./memory"
+log_level = "INFO"
+max_recent_events = 8
+consolidation_threshold_days = 3
+watchdog_default_seconds = 15
