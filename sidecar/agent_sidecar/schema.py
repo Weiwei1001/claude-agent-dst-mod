@@ -26,6 +26,8 @@ TriggerType = Literal[
 ]
 
 
+# 2D only: DST is 3-axis internally but ground entities always have y≈0, so
+# the wire protocol omits y entirely (see spec §6.1).
 class Pos(BaseModel):
     x: float
     z: float

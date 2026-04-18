@@ -1,4 +1,6 @@
 import pytest
+from pydantic import ValidationError
+
 from agent_sidecar.schema import Event, Action, Response, ActionType
 
 def test_event_parses_minimal_watchdog():
@@ -33,11 +35,11 @@ def test_event_rejects_unknown_trigger():
            "player": {"id": 1, "name": "W", "pos": {"x": 0, "z": 0}, "hp_pct": 1.0,
                       "current_action": None},
            "nearby_entities": [], "trigger_payload": {}}
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         Event.model_validate(raw)
 
-def test_action_requires_correct_fields_for_type():
-    # chop requires target_id
+def test_action_parses_valid_field_combinations():
+    # chop typically takes target_id
     a = Action(type=ActionType.CHOP, target_id=42)
     assert a.target_id == 42
     # goto requires pos
