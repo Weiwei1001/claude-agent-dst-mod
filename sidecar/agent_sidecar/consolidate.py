@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from anthropic import AsyncAnthropic
 
 from .memory import AgentMemory
+from .metrics import Metrics
 from .prompts import CONSOLIDATION_PROMPT, UPDATE_MEMORY_TOOL
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ async def consolidate_memory(
     model: str,
     from_day: int,
     to_day: int,
+    metrics: "Metrics | None" = None,
 ) -> ConsolidationReport:
     markdown_files = memory.load_all_markdown()
     events = memory.load_recent_events()
@@ -48,6 +50,15 @@ async def consolidate_memory(
         tools=[UPDATE_MEMORY_TOOL],
         messages=[{"role": "user", "content": user_msg}],
     )
+
+    if metrics is not None:
+        u = resp.usage
+        metrics.record_decision(
+            input_tokens=u.input_tokens, output_tokens=u.output_tokens,
+            cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+            cache_creation_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+            elapsed_ms=0,
+        )
 
     report = ConsolidationReport(
         input_tokens=resp.usage.input_tokens,

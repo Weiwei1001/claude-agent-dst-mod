@@ -37,6 +37,7 @@ def deps(tmp_path):
     return AgentDependencies(
         anthropic_client=anthropic_client,
         memory=mem,
+        metrics=None,
         model="claude-sonnet-4-6",
     )
 
@@ -153,3 +154,13 @@ async def test_decide_caps_at_max_tool_rounds(deps, event):
     response = await agent.decide(event)
     assert response.action.type == ActionType.IDLE
     assert deps.anthropic_client.messages.create.await_count == 3
+
+
+async def test_decide_works_without_metrics(deps, event):
+    assert deps.metrics is None
+    deps.anthropic_client.messages.create.return_value = make_tool_use_response({
+        "type": "idle", "thought_bubble": "k",
+    })
+    agent = ClaudeAgent(deps=deps, state=AgentState(agent_id="a1"))
+    resp = await agent.decide(event)
+    assert resp.action.type == ActionType.IDLE

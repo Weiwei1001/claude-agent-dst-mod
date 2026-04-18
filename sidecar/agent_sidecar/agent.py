@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +11,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types import Message
 
 from .memory import AgentMemory
+from .metrics import Metrics
 from .prompts import (
     SYSTEM_PROMPT, ALL_TOOLS, ACTION_TOOL_SCHEMA, build_user_message,
 )
@@ -23,6 +25,7 @@ log = logging.getLogger(__name__)
 class AgentDependencies:
     anthropic_client: AsyncAnthropic
     memory: AgentMemory
+    metrics: "Metrics | None" = None
     model: str = "claude-sonnet-4-6"
     max_tool_rounds: int = 4
 
@@ -50,6 +53,7 @@ class ClaudeAgent:
             chat: str | None = None
 
             for _round in range(self.deps.max_tool_rounds):
+                start = time.perf_counter()
                 resp: Message = await self.deps.anthropic_client.messages.create(
                     model=self.deps.model,
                     max_tokens=1024,
@@ -60,6 +64,15 @@ class ClaudeAgent:
                     tools=ALL_TOOLS,
                     messages=messages,
                 )
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                if self.deps.metrics is not None:
+                    u = resp.usage
+                    self.deps.metrics.record_decision(
+                        input_tokens=u.input_tokens, output_tokens=u.output_tokens,
+                        cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+                        cache_creation_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+                        elapsed_ms=elapsed_ms,
+                    )
 
                 tool_results: list[dict[str, Any]] = []
                 assistant_blocks: list[dict[str, Any]] = []
