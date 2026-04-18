@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+*.egg-info/
+dist/
+build/
+
+# uv
+.uv/
+
+# Runtime data
+sidecar/memory/
+sidecar/sidecar.log
+sidecar/metrics.json
+sidecar/config.toml
+sidecar/*.log
+
+# macOS
+.DS_Store
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# DST testing artifacts
+client_log.txt
+server_log.txt
