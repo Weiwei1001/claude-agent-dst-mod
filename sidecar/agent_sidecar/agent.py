@@ -1,1 +1,164 @@
-"""agent — Claude decision loop for one agent_id."""
+"""agent — core Claude decision loop (Agent-SDK-style) over Anthropic SDK."""
+from __future__ import annotations
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from anthropic import AsyncAnthropic
+from anthropic.types import Message
+
+from .memory import AgentMemory
+from .prompts import (
+    SYSTEM_PROMPT, ALL_TOOLS, ACTION_TOOL_SCHEMA, build_user_message,
+)
+from .schema import Action, ActionType, Event, Response
+from .state import AgentState
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class AgentDependencies:
+    anthropic_client: AsyncAnthropic
+    memory: AgentMemory
+    model: str = "claude-sonnet-4-6"
+    max_tool_rounds: int = 4
+
+
+class ClaudeAgent:
+    """One instance per agent_id. Keeps its own AgentState reference."""
+
+    def __init__(self, deps: AgentDependencies, state: AgentState):
+        self.deps = deps
+        self.state = state
+
+    async def decide(self, event: Event) -> Response:
+        # Log the incoming event
+        self.deps.memory.append_event(_event_digest(event))
+
+        # Assemble conversation
+        memory_index = self.deps.memory.read("MEMORY.md")
+        user_msg = build_user_message(event, self.state, memory_index)
+        messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]
+
+        action: Action | None = None
+        thought: str = ""
+        chat: str | None = None
+
+        for _round in range(self.deps.max_tool_rounds):
+            resp: Message = await self.deps.anthropic_client.messages.create(
+                model=self.deps.model,
+                max_tokens=1024,
+                system=[
+                    {"type": "text", "text": SYSTEM_PROMPT,
+                     "cache_control": {"type": "ephemeral"}},
+                ],
+                tools=ALL_TOOLS,
+                messages=messages,
+            )
+
+            tool_results: list[dict[str, Any]] = []
+            assistant_blocks: list[dict[str, Any]] = []
+            for block in resp.content:
+                btype = getattr(block, "type", None)
+                if btype == "tool_use":
+                    assistant_blocks.append({
+                        "type": "tool_use",
+                        "id": block.id,
+                        "name": block.name,
+                        "input": block.input,
+                    })
+                    if block.name == "do_action":
+                        action, thought, chat = _parse_action_block(block.input)
+                    elif block.name == "read_memory":
+                        content = self._handle_read(block.input)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": content,
+                        })
+                    elif block.name == "update_memory":
+                        ok = self._handle_write(block.input)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": "ok" if ok else "error",
+                            "is_error": not ok,
+                        })
+                elif btype == "text":
+                    assistant_blocks.append({"type": "text", "text": block.text})
+
+            # End condition: action was emitted
+            if action is not None:
+                break
+
+            # Otherwise feed tool results back
+            if not tool_results:
+                # model didn't use any tool and didn't pick an action; break to fallback
+                break
+
+            messages.append({"role": "assistant", "content": assistant_blocks})
+            messages.append({"role": "user", "content": tool_results})
+
+        if action is None:
+            log.warning("agent %s: no valid action after %d rounds, defaulting to idle",
+                        self.state.agent_id, self.deps.max_tool_rounds)
+            action = Action(type=ActionType.IDLE)
+            thought = "invalid response, idling"
+
+        outcome = None  # filled in by next event's action_complete trigger
+        self.state.record(event, action, outcome=outcome)
+        return Response(action=action, thought_bubble=thought or None,
+                        chat_say=chat, next_check_in=15)
+
+    def _handle_read(self, inp: dict[str, Any]) -> str:
+        path = inp.get("path", "")
+        try:
+            return self.deps.memory.read(path) or "(empty)"
+        except ValueError as e:
+            return f"error: {e}"
+
+    def _handle_write(self, inp: dict[str, Any]) -> bool:
+        path = inp.get("path", "")
+        content = inp.get("content", "")
+        try:
+            self.deps.memory.write(path, content)
+            return True
+        except ValueError:
+            return False
+
+
+def _parse_action_block(inp: dict[str, Any]) -> tuple[Action | None, str, str | None]:
+    """Parse do_action tool input → Action, thought, chat_say."""
+    try:
+        atype = ActionType(inp.get("type"))
+    except ValueError:
+        return None, f"invalid action type: {inp.get('type')}", None
+    pos = inp.get("pos")
+    pos_obj = None
+    if pos:
+        pos_obj = {"x": pos["x"], "z": pos["z"]}
+    action = Action(
+        type=atype,
+        target_id=inp.get("target_id"),
+        pos=pos_obj,
+        item_id=inp.get("item_id"),
+        from_id=inp.get("from_id"),
+    )
+    thought = inp.get("thought_bubble", "")
+    chat = inp.get("chat_say")
+    return action, thought, chat
+
+
+def _event_digest(event: Event) -> dict[str, Any]:
+    return {
+        "t": event.timestamp_ingame,
+        "day": event.world.day,
+        "trigger": event.trigger,
+        "self_hp": event.self_.hp.cur,
+        "self_hunger": event.self_.hunger.cur,
+        "self_pos": [event.self_.pos.x, event.self_.pos.z],
+        "nearby_count": len(event.nearby_entities),
+        "payload": event.trigger_payload,
+    }
