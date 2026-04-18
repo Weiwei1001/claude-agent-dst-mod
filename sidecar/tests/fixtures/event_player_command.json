@@ -1,0 +1,10 @@
+{
+  "agent_id": "c1_guid_1",
+  "trigger": "player_command",
+  "timestamp_ingame": 120,
+  "world": {"day": 1, "time_of_day": "day", "season": "autumn", "minutes_to_next_phase": 3.0, "temperature": 20},
+  "self": {"pos": {"x": -240, "z": 180}, "hp": {"cur": 180, "max": 200}, "hunger": {"cur": 120, "max": 150}, "sanity": {"cur": 160, "max": 200}, "moisture": 0, "inventory": [{"id": 4521, "prefab": "axe", "uses_left": 0.8, "equipped": "hand"}], "current_action": null, "fallback_mode": false},
+  "player": {"id": 1, "name": "Wilson", "pos": {"x": -237, "z": 182}, "hp_pct": 1.0, "current_action": null},
+  "nearby_entities": [{"id": 234, "prefab": "evergreen", "pos": {"x": -230, "z": 180}, "dist": 10, "tags": ["tree", "choppable"]}],
+  "trigger_payload": {"source": "chat", "text": "go chop 5 trees"}
+}
