@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from anthropic import AsyncAnthropic
+from anthropic import APIError, APITimeoutError, AsyncAnthropic
 from anthropic.types import Message
 
 from .memory import AgentMemory
@@ -28,6 +28,7 @@ class AgentDependencies:
     metrics: "Metrics | None" = None
     model: str = "claude-sonnet-4-6"
     max_tool_rounds: int = 4
+    max_retries: int = 3
 
 
 class ClaudeAgent:
@@ -52,80 +53,87 @@ class ClaudeAgent:
             thought: str = ""
             chat: str | None = None
 
-            for _round in range(self.deps.max_tool_rounds):
-                start = time.perf_counter()
-                resp: Message = await self.deps.anthropic_client.messages.create(
-                    model=self.deps.model,
-                    max_tokens=1024,
-                    system=[
-                        {"type": "text", "text": SYSTEM_PROMPT,
-                         "cache_control": {"type": "ephemeral"}},
-                    ],
-                    tools=ALL_TOOLS,
-                    messages=messages,
-                )
-                elapsed_ms = int((time.perf_counter() - start) * 1000)
-                if self.deps.metrics is not None:
-                    u = resp.usage
-                    self.deps.metrics.record_decision(
-                        input_tokens=u.input_tokens, output_tokens=u.output_tokens,
-                        cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
-                        cache_creation_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
-                        elapsed_ms=elapsed_ms,
+            try:
+                for _round in range(self.deps.max_tool_rounds):
+                    start = time.perf_counter()
+                    resp: Message = await self._call_with_retry(
+                        model=self.deps.model,
+                        max_tokens=1024,
+                        system=[
+                            {"type": "text", "text": SYSTEM_PROMPT,
+                             "cache_control": {"type": "ephemeral"}},
+                        ],
+                        tools=ALL_TOOLS,
+                        messages=messages,
                     )
+                    elapsed_ms = int((time.perf_counter() - start) * 1000)
+                    if self.deps.metrics is not None:
+                        u = resp.usage
+                        self.deps.metrics.record_decision(
+                            input_tokens=u.input_tokens, output_tokens=u.output_tokens,
+                            cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+                            cache_creation_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+                            elapsed_ms=elapsed_ms,
+                        )
 
-                tool_results: list[dict[str, Any]] = []
-                assistant_blocks: list[dict[str, Any]] = []
-                for block in resp.content:
-                    btype = getattr(block, "type", None)
-                    if btype == "tool_use":
-                        assistant_blocks.append({
-                            "type": "tool_use",
-                            "id": block.id,
-                            "name": block.name,
-                            "input": block.input,
-                        })
-                        if block.name == "do_action":
-                            action, thought, chat = _parse_action_block(block.input)
-                            if action is None:
-                                # Acknowledge the invalid tool call so the messages
-                                # buffer stays protocol-consistent if we continue
-                                # looping.
+                    tool_results: list[dict[str, Any]] = []
+                    assistant_blocks: list[dict[str, Any]] = []
+                    for block in resp.content:
+                        btype = getattr(block, "type", None)
+                        if btype == "tool_use":
+                            assistant_blocks.append({
+                                "type": "tool_use",
+                                "id": block.id,
+                                "name": block.name,
+                                "input": block.input,
+                            })
+                            if block.name == "do_action":
+                                action, thought, chat = _parse_action_block(block.input)
+                                if action is None:
+                                    # Acknowledge the invalid tool call so the messages
+                                    # buffer stays protocol-consistent if we continue
+                                    # looping.
+                                    tool_results.append({
+                                        "type": "tool_result",
+                                        "tool_use_id": block.id,
+                                        "content": f"error: {thought}",
+                                        "is_error": True,
+                                    })
+                            elif block.name == "read_memory":
+                                content = self._handle_read(block.input)
                                 tool_results.append({
                                     "type": "tool_result",
                                     "tool_use_id": block.id,
-                                    "content": f"error: {thought}",
-                                    "is_error": True,
+                                    "content": content,
                                 })
-                        elif block.name == "read_memory":
-                            content = self._handle_read(block.input)
-                            tool_results.append({
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": content,
-                            })
-                        elif block.name == "update_memory":
-                            ok = self._handle_write(block.input)
-                            tool_results.append({
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": "ok" if ok else "error",
-                                "is_error": not ok,
-                            })
-                    elif btype == "text":
-                        assistant_blocks.append({"type": "text", "text": block.text})
+                            elif block.name == "update_memory":
+                                ok = self._handle_write(block.input)
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": "ok" if ok else "error",
+                                    "is_error": not ok,
+                                })
+                        elif btype == "text":
+                            assistant_blocks.append({"type": "text", "text": block.text})
 
-                # End condition: action was emitted
-                if action is not None:
-                    break
+                    # End condition: action was emitted
+                    if action is not None:
+                        break
 
-                # Otherwise feed tool results back
-                if not tool_results:
-                    # model didn't use any tool and didn't pick an action; break to fallback
-                    break
+                    # Otherwise feed tool results back
+                    if not tool_results:
+                        # model didn't use any tool and didn't pick an action; break to fallback
+                        break
 
-                messages.append({"role": "assistant", "content": assistant_blocks})
-                messages.append({"role": "user", "content": tool_results})
+                    messages.append({"role": "assistant", "content": assistant_blocks})
+                    messages.append({"role": "user", "content": tool_results})
+            except (APIError, APITimeoutError) as e:
+                log.error("agent %s: Claude offline after retries: %s", self.state.agent_id, e)
+                action = Action(type=ActionType.IDLE)
+                self.state.record(event, action, outcome="claude_offline")
+                return Response(action=action, thought_bubble="thinking offline",
+                                chat_say=None, next_check_in=15)
 
             if action is None:
                 log.warning("agent %s: no valid action after %d rounds, defaulting to idle",
@@ -153,6 +161,22 @@ class ClaudeAgent:
             return True
         except (ValueError, OSError):
             return False
+
+    async def _call_with_retry(self, **kwargs) -> Message:
+        last_exc: Exception | None = None
+        for attempt in range(self.deps.max_retries):
+            try:
+                return await self.deps.anthropic_client.messages.create(**kwargs)
+            except (APIError, APITimeoutError) as e:
+                last_exc = e
+                if attempt == self.deps.max_retries - 1:
+                    break
+                delay = 2 ** attempt
+                log.warning("Claude call failed (attempt %d): %s; retrying in %ds",
+                            attempt + 1, type(e).__name__, delay)
+                await asyncio.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
 
 
 def _parse_action_block(inp: dict[str, Any]) -> tuple[Action | None, str, str | None]:
